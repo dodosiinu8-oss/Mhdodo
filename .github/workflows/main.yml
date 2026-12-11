@@ -1,0 +1,90 @@
+name: Build Android APK (touch controls)
+
+# Builds libmain.so (the runtime, with the touch controls) and the APK from this source tree.
+#
+# The recompiled game code (libmhgugame.so) is NOT built here: it is made from the game's own files (make gen GAME=...),
+# which a CI runner does not have. It is taken from the official 0.21.7 Android release instead. Only runtime/ changed
+# in this tree (not tools/gen.py, lifter.py, neon.py, nso.py, hle_symbols.txt, cpu.h, vfp.h, neon_rt.h, gamelib.h), so
+# that library fits the runtime built here. The job checks it: it looks for the library's id inside the official file
+# and stops with a message when none of the ids this tree can have is there.
+#
+# Run it from the Actions tab ("Run workflow"). Either put the official APK in the repository root as official.apk,
+# or give its address in the box (the default is where the project's releases page should have it: check it).
+on:
+  workflow_dispatch:
+    inputs:
+      official_apk_url:
+        description: "Official Android-MHGURecomp.0.21.7.apk (ignored when official.apk is in the repository)"
+        required: false
+        default: "https://github.com/morerokk/MHGURecomp/releases/download/0.21.7/Android-MHGURecomp.0.21.7.apk"
+      version:
+        description: "Version name shown in the app"
+        required: false
+        default: "0.21.7-touch"
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      NDK_VERSION: "27.2.12479018"
+      ABI: arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang python3 curl unzip make
+
+      - name: Android SDK pieces (NDK, cmake, build-tools, platform 35)
+        run: |
+          set +o pipefail
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses > /dev/null
+          "$SM" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;${NDK_VERSION}"
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Get the official APK
+        run: |
+          if [ -f official.apk ]; then cp official.apk /tmp/official.apk
+          else curl -fL --retry 3 "${{ inputs.official_apk_url }}" -o /tmp/official.apk; fi
+          unzip -l /tmp/official.apk | grep -E "lib/arm64-v8a|assets/bonus" || true
+          mkdir -p /tmp/official && unzip -o -q /tmp/official.apk "lib/arm64-v8a/libmhgugame.so" -d /tmp/official
+          unzip -o -q /tmp/official.apk "assets/bonus/system" -d /tmp/official || echo "(no bonus/system in the official APK: left out)"
+          mkdir -p "build-android/lib/${ABI}" build-android/bonus
+          cp /tmp/official/lib/arm64-v8a/libmhgugame.so "build-android/lib/${ABI}/"
+          [ -f /tmp/official/assets/bonus/system ] && cp /tmp/official/assets/bonus/system build-android/bonus/system || true
+
+      - name: Find the game library's id
+        run: |
+          id_of() { (cd "$1" && make -s PLATFORM=android ABI="$ABI" NDK="$NDK" -pn 2>/dev/null | sed -n 's/^GAMELIB_ID := //p' | head -1); }
+          LIB="build-android/lib/${ABI}/libmhgugame.so"
+          # the id hashes the sources as they are, so Windows (CRLF) and Linux (LF) checkouts have different ids:
+          # try this tree as it is, then with the line endings made LF
+          ID_RAW=$(id_of .)
+          rm -rf /tmp/lf && mkdir /tmp/lf && cp -r . /tmp/lf/ && rm -rf /tmp/lf/build-android /tmp/lf/.git
+          find /tmp/lf/tools /tmp/lf/runtime -type f \( -name '*.py' -o -name '*.c' -o -name '*.h' -o -name '*.txt' \) -exec sed -i 's/\r$//' {} +
+          ID_LF=$(id_of /tmp/lf)
+          echo "this tree: $ID_RAW (as it is), $ID_LF (LF)"
+          for ID in "$ID_RAW" "$ID_LF"; do
+            if [ -n "$ID" ] && grep -qa "$ID" "$LIB"; then echo "GAMELIB_ID=$ID" >> "$GITHUB_ENV"; echo "official library has id $ID"; exit 0; fi
+          done
+          echo "::error::The official libmhgugame.so has neither id. It was built from different sources or flags than this tree (is it 0.21.7?)."
+          exit 1
+
+      - name: Build
+        run: |
+          make PLATFORM=android ABI="$ABI" NDK="$NDK" VERSION="${{ inputs.version }}" GAMELIB_ID="$GAMELIB_ID" -j"$(nproc)" apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mhgurecomp-touch-apk
+          path: build-android/mhgurecomp.apk
+          if-no-files-found: error
+          
