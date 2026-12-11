@@ -1,0 +1,140 @@
+name: Build MHGURecomp Touch APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      official_apk_url:
+        description: "URL APK resmi MHGURecomp 0.21.7"
+        required: false
+        default: "https://github.com/morerokk/MHGURecomp/releases/download/0.21.7/Android-MHGURecomp.0.21.7.apk"
+      version:
+        description: "Nama versi APK"
+        required: false
+        default: "0.21.7-touch"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      NDK_VERSION: "27.2.12479018"
+      ABI: arm64-v8a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project source from ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 1 -type f -iname 'MHGURecomp-0.21.7-touch.zip' -print -quit)"
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo "Project ZIP not found in repository root."
+            exit 1
+          fi
+          mkdir -p source
+          unzip -q "$ZIP_FILE" -d source
+          MAKEFILE="$(find source -type f -name Makefile -print -quit)"
+          if [[ -z "$MAKEFILE" ]]; then
+            echo "Makefile not found inside project ZIP."
+            exit 1
+          fi
+          SOURCE_DIR="$(dirname "$MAKEFILE")"
+          cp -a "$SOURCE_DIR"/. .
+          test -s Makefile
+          echo "Project source extracted from $ZIP_FILE"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake ninja-build python3 curl unzip make
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set +o pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;${NDK_VERSION}"
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Download official APK and extract game library
+        shell: bash
+        env:
+          APK_URL: ${{ inputs.official_apk_url }}
+        run: |
+          set -euo pipefail
+          if [[ -f official.apk ]]; then
+            cp official.apk /tmp/official.apk
+          else
+            test -n "$APK_URL"
+            curl -fL --retry 3 --retry-delay 2 "$APK_URL" -o /tmp/official.apk
+          fi
+
+          unzip -t /tmp/official.apk
+          mkdir -p /tmp/official "build-android/lib/${ABI}" build-android/bonus
+          unzip -o -q /tmp/official.apk \
+            "lib/${ABI}/libmhgugame.so" \
+            "assets/bonus/system" \
+            -d /tmp/official
+
+          test -s "/tmp/official/lib/${ABI}/libmhgugame.so"
+          cp "/tmp/official/lib/${ABI}/libmhgugame.so" \
+            "build-android/lib/${ABI}/libmhgugame.so"
+
+          if [[ -s /tmp/official/assets/bonus/system ]]; then
+            cp /tmp/official/assets/bonus/system build-android/bonus/system
+          fi
+
+      - name: Read game-library ID for runtime packaging
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          lib = pathlib.Path("build-android/lib/arm64-v8a/libmhgugame.so").read_bytes()
+          ids = sorted(set(x.decode() for x in re.findall(
+              rb"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", lib
+          )))
+          if len(ids) != 1:
+              print(f"Expected exactly one 16-character game-library ID, found: {ids}")
+              sys.exit(1)
+          game_id = ids[0]
+          print(f"Using ID embedded in official game library: {game_id}")
+          pathlib.Path("/tmp/gamelib-id").write_text(game_id + "\n")
+          PY
+          echo "GAMELIB_ID=$(cat /tmp/gamelib-id)" >> "$GITHUB_ENV"
+
+      - name: Build touch-enabled Android APK
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          make PLATFORM=android \
+            ABI="${ABI}" \
+            NDK="${NDK}" \
+            VERSION="${VERSION}" \
+            GAMELIB_ID="${GAMELIB_ID}" \
+            -j"$(nproc)" apk
+          test -s build-android/mhgurecomp.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHGURecomp-0.21.7-Touch-arm64-v8a
+          path: build-android/mhgurecomp.apk
+          if-no-files-found: error
+          retention-days: 14
